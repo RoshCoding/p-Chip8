@@ -21,3 +21,9 @@ The emulator "visualizes" the real hardware through the use of class attributes.
 
 **NOTE:** The p-Chip8 emulator does **NOT** come with built in audio support. Additionally, it does not come with a User Interface, so any usage or execution of ROM files must be done through direct interaction with the source code (which is freely provided). Please note that the code is not without its issues, and may be unable to perfectly execute some ROM files as would be seen with the original hardware. Finally, the p-Chip8 emulator does **NOT** provide any ROM files, as those may be considered copyright material. 
 The emulator and any individuals associated with its creation do **NOT** support or condone piracy or the illegal acquisition of ROM files or any copyrighted material. This project is made strictly for educational purposes alone.
+
+Screenshot of Particles demo ROM:
+<img width="1116" height="562" alt="image" src="https://github.com/user-attachments/assets/854da173-4c4d-46f5-81d2-c6eec77f2d72" />
+
+Screenshot of Maze demo ROM:
+<img width="1118" height="556" alt="image" src="https://github.com/user-attachments/assets/5773d052-5cfd-4c2f-b9bb-1c108c1f2fef" />
