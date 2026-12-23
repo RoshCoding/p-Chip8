@@ -19,9 +19,67 @@ The p-Chip8 emulator is designed to emulate the Chip 8 system using Python, with
 
 The emulator "visualizes" the real hardware through the use of class attributes. Opcodes are defined as class methods and set in a reference table that is partially sorted by matching initial 4 bits. The emulator reads ROM files and then runs the information in the file through the emulated hardware (instanced with an object of the created Chip8 class), which enables execution of the ROM file without the use of the actual hardware.
 
-**NOTE:** The p-Chip8 emulator does **NOT** come with built in audio support. Additionally, it does not come with a User Interface, so any usage or execution of ROM files must be done through direct interaction with the source code (which is freely provided). Please note that the code is not without its issues, and may be unable to perfectly execute some ROM files as would be seen with the original hardware. Finally, the p-Chip8 emulator does **NOT** provide any ROM files, as those may be considered copyright material. 
+**NOTE:** The p-Chip8 emulator does **NOT** come with built in audio support. Additionally, it does not come with a User Interface, so ROM files must be run from the command line with `python main.py <path to ROM>`. Please note that the code is not without its issues, and may be unable to perfectly execute some ROM files as would be seen with the original hardware. Finally, the p-Chip8 emulator does **NOT** provide any ROM files, as those may be considered copyright material. 
 The emulator and any individuals associated with its creation do **NOT** support or condone piracy or the illegal acquisition of ROM files or any copyrighted material. This project is made strictly for educational purposes alone.
 
+## Requirements:
+- Python 3.10 or newer
+- [pygame-ce](https://pypi.org/project/pygame-ce/), a maintained version of Pygame that is imported under the same name
+- A Chip 8 ROM file (not included), up to 3,584 bytes in size
+
+## Installation:
+1. Download the project:
+   ```
+   git clone https://github.com/RoshCoding/p-Chip8.git
+   cd p-Chip8
+   ```
+2. Create and activate a virtual environment:
+   ```
+   python -m venv .venv
+   source .venv/bin/activate
+   ```
+   On Windows, activate it with `.venv\Scripts\activate` instead.
+3. Install pygame-ce:
+   ```
+   pip install pygame-ce
+   ```
+   If the original `pygame` package is already installed in the same environment, remove it first with `pip uninstall pygame`, as the two conflict.
+
+## Usage:
+Run the emulator with the path to a ROM file. Use quotes if the path contains spaces:
+```
+python main.py path/to/rom.ch8
+```
+Press `Escape` or close the window to quit. If the ROM cannot be loaded, or does something the emulator cannot recover from, a message is printed in the terminal and the emulator closes.
+
+Games that run too fast or too slow can be adjusted by changing `CYCLES_PER_FRAME` near the top of `main.py`. The default of 10 runs about 600 instructions per second.
+
+## Controls:
+The Chip 8 uses a 16-key keypad, which is mapped to the left side of the keyboard:
+```
+Chip 8 keypad      Keyboard
+ 1  2  3  C        1  2  3  4
+ 4  5  6  D        Q  W  E  R
+ 7  8  9  E        A  S  D  F
+ A  0  B  F        Z  X  C  V
+```
+Each ROM decides which keys it uses. When a ROM waits for a key, the input is registered once the key is released.
+
+## Compatibility:
+The emulator supports the standard Chip 8 instructions, but not the SUPER-Chip extensions. Some ROMs may behave differently because these details do not match the original COSMAC VIP:
+- The `8xy1`, `8xy2` and `8xy3` instructions do not reset VF
+- `Fx55` and `Fx65` do not change the index register
+- `8xy6` and `8xyE` shift Vx directly and ignore Vy
+- Sprites wrap around the edges of the screen instead of being cut off
+- Drawing does not wait for the next screen refresh
+
+## Tests:
+The tests run without opening a window:
+```
+python -m unittest
+```
+
+## Screenshots:
 Screenshot of Particles demo ROM:
 <img width="1116" height="562" alt="image" src="https://github.com/user-attachments/assets/854da173-4c4d-46f5-81d2-c6eec77f2d72" />
 

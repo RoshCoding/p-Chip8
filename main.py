@@ -1,6 +1,5 @@
 import pygame
 import sys
-import ctypes
 import random
 import time
 
@@ -9,12 +8,20 @@ random.seed(time.time_ns())
 START_ADDRESS = 0x200
 FONTSET_START_ADDRESS = 0x50
 FONTSET_SIZE = 80
+MEMORY_SIZE = 4096
+CYCLES_PER_FRAME = 10  # Instructions per 60 Hz frame (about 600 per second)
+
+
+# Raised when the emulated program does something it cannot recover from
+class Chip8Error(Exception):
+    pass
+
 
 # Define the Chip8 class
 class Chip8():
     def __init__(self):
         self.registers = [0] * 16  
-        self.memory = [0] * 4096 
+        self.memory = [0] * MEMORY_SIZE
         self.index = 0
         self.pc = START_ADDRESS
         self.stack = [0] * 16 
@@ -24,9 +31,10 @@ class Chip8():
         self.keypad = [0] * 16  
         self.display = [0] * (64 * 32)  
         self.opcode = 0
+        self.waiting_key = None  # Key held down during Fx0A, until it is released
 
         self.table = {
-            0x0: self.table0,
+            0x0: self.dispatch0,
             0x1: self.OP_1NNN,
             0x2: self.OP_2NNN,
             0x3: self.OP_3xkk,
@@ -34,14 +42,14 @@ class Chip8():
             0x5: self.OP_5xy0,
             0x6: self.OP_6xkk,
             0x7: self.OP_7xkk,
-            0x8: self.table8,
+            0x8: self.dispatch8,
             0x9: self.OP_9xy0,
             0xA: self.OP_Annn,
             0xB: self.OP_Bnnn,
             0xC: self.OP_Cxkk,
             0xD: self.OP_Dxyn,
-            0xE: self.tableE,
-            0xF: self.tableF
+            0xE: self.dispatchE,
+            0xF: self.dispatchF
         }
 
         self.table0 = {i: self.op_null for i in range(0x10)}
@@ -79,22 +87,22 @@ class Chip8():
         self.tableF[0x65] = self.OP_Fx65
         
 
-    def table0(self, opcode):
+    def dispatch0(self, opcode):
         sub_opcode = opcode & 0x00FF
         return self.table0.get(sub_opcode, self.op_null)
 
 
-    def table8(self, opcode):
+    def dispatch8(self, opcode):
         sub_opcode = opcode & 0x000F
         return self.table8.get(sub_opcode, self.op_null)
 
 
-    def tableE(self, opcode):
+    def dispatchE(self, opcode):
         sub_opcode = opcode & 0x00FF
         return self.tableE.get(sub_opcode, self.op_null)
 
         
-    def tableF(self, opcode):
+    def dispatchF(self, opcode):
         sub_opcode = opcode & 0x00FF
         return self.tableF.get(sub_opcode, self.op_null)
 
@@ -109,8 +117,11 @@ class Chip8():
     def load_rom(self, rom_path):
         with open(rom_path, 'rb') as f:
             rom = f.read()
-            for i, byte in enumerate(rom):
-                self.memory[START_ADDRESS + i] = byte
+        max_size = MEMORY_SIZE - START_ADDRESS
+        if len(rom) > max_size:
+            raise Chip8Error(f"ROM is too large: {len(rom)} bytes (maximum is {max_size})")
+        for i, byte in enumerate(rom):
+            self.memory[START_ADDRESS + i] = byte
 
     def load_fontset(self):
         for i in range(FONTSET_SIZE):
@@ -130,9 +141,7 @@ class Chip8():
     def OP_00EE(self, *args):
         # Ensure stack pointer is within bounds
         if self.stack_pointer <= 0:
-            print("Stack underflow error")
-            self.pc = 0  # Reset program counter to prevent further execution
-            return
+            raise Chip8Error("Stack underflow: return without a matching call")
         self.stack_pointer -= 1
         self.pc = self.stack[self.stack_pointer]
     
@@ -153,9 +162,7 @@ class Chip8():
         # The program counter is set to the address
         # Stack pointer should not exceed the stack size
         if self.stack_pointer >= len(self.stack):
-            print("Stack overflow error")
-            self.pc = 0
-            return
+            raise Chip8Error("Stack overflow: too many nested calls")
         nnn = self.opcode & 0x0FFF
         self.stack[self.stack_pointer] = self.pc
         self.stack_pointer += 1
@@ -212,7 +219,7 @@ class Chip8():
         # The last byte of the opcode is the value to add (kk)
         x = (self.opcode & 0x0F00) >> 8
         kk = self.opcode & 0x00FF
-        self.registers[x] += kk   
+        self.registers[x] = (self.registers[x] + kk) & 0xFF
     
     # LD Vx, Vy - Set Vx = Vy
     def OP_8xy0(self, *args):
@@ -263,12 +270,10 @@ class Chip8():
         x = (self.opcode & 0x0F00) >> 8
         y = (self.opcode & 0x00F0) >> 4
 
-        sum = self.registers[x] + self.registers[y]
-        if sum > 255:
-            self.registers[0xF] = 1
-        else:
-            self.registers[0xF] = 0
-        self.registers[x] = sum & 0xFF
+        # VF is written last so the flag survives when Vx is VF
+        total = self.registers[x] + self.registers[y]
+        self.registers[x] = total & 0xFF
+        self.registers[0xF] = 1 if total > 0xFF else 0
     
     # SUB Vx, Vy - Set Vx = Vx - Vy, set VF = NOT borrow
     def OP_8xy5(self, *args):
@@ -279,21 +284,21 @@ class Chip8():
         x = (self.opcode & 0x0F00) >> 8
         y = (self.opcode & 0x00F0) >> 4
 
-        if self.registers[x] > self.registers[y]:
-            self.registers[0xF] = 1
-        else:
-            self.registers[0xF] = 0
-        self.registers[x] -= self.registers[y]
+        # VF is written last so it cannot corrupt the operands or be overwritten
+        no_borrow = self.registers[x] >= self.registers[y]
+        self.registers[x] = (self.registers[x] - self.registers[y]) & 0xFF
+        self.registers[0xF] = 1 if no_borrow else 0
 
-    # SHR Vx {, Vy} - Set Vx = Vx SHL 1
+    # SHR Vx {, Vy} - Set Vx = Vx SHR 1
     def OP_8xy6(self, *args):
         # Set Vx = Vx SHR 1
         # The opcode is stored in self.opcode
         # The first byte of the opcode is the register number (Vx)
         # The second byte of the opcode is the register number (Vy)
         x = (self.opcode & 0x0F00) >> 8
-        self.registers[0xF] = self.registers[x] & 0x1
+        shifted_out = self.registers[x] & 0x1
         self.registers[x] >>= 1
+        self.registers[0xF] = shifted_out
     
     # SUBN Vx, Vy - Set Vx = Vy - Vx, set VF = NOT borrow
     def OP_8xy7(self, *args):
@@ -305,11 +310,9 @@ class Chip8():
         x = (self.opcode & 0x0F00) >> 8
         y = (self.opcode & 0x00F0) >> 4
 
-        if self.registers[y] > self.registers[x]:
-            self.registers[0xF] = 1
-        else:
-            self.registers[0xF] = 0
-        self.registers[x] = self.registers[y] - self.registers[x]
+        no_borrow = self.registers[y] >= self.registers[x]
+        self.registers[x] = (self.registers[y] - self.registers[x]) & 0xFF
+        self.registers[0xF] = 1 if no_borrow else 0
     
     # SHL Vx {, Vy} - Set Vx = Vx SHL 1
     def OP_8xyE(self, *args):
@@ -318,8 +321,9 @@ class Chip8():
         # The first byte of the opcode is the register number (Vx)
         # The second byte of the opcode is the register number (Vy)
         x = (self.opcode & 0x0F00) >> 8
-        self.registers[0xF] = (self.registers[x] >> 7) & 0x1
-        self.registers[x] <<= 1
+        shifted_out = (self.registers[x] >> 7) & 0x1
+        self.registers[x] = (self.registers[x] << 1) & 0xFF
+        self.registers[0xF] = shifted_out
     
     # SNE Vx, Vy - Skip next instruction if Vx != Vy
     def OP_9xy0(self, *args):
@@ -371,7 +375,7 @@ class Chip8():
         self.registers[0xF] = 0  # Reset collision flag
 
         for row in range(n):
-            sprite_row = self.memory[self.index + row]
+            sprite_row = self.memory[(self.index + row) & 0x0FFF]
             for col in range(8):
                 if sprite_row & (0x80 >> col):
                     display_index = (xPos + col) % 64 + ((yPos + row) % 32) * 64
@@ -385,7 +389,7 @@ class Chip8():
         # The opcode is stored in self.opcode
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
-        if self.keypad[self.registers[x]] == 1:
+        if self.keypad[self.registers[x] & 0xF] == 1:
             self.pc += 2
     
     # SKNP Vx - Skip next instruction if key with the value of Vx is not pressed
@@ -394,7 +398,7 @@ class Chip8():
         # The opcode is stored in self.opcode
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
-        if self.keypad[self.registers[x]] == 0:
+        if self.keypad[self.registers[x] & 0xF] == 0:
             self.pc += 2
     
     # LD Vx, DT - Set Vx = delay timer value
@@ -412,58 +416,19 @@ class Chip8():
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
 
-        # Wait for a key press
-        if self.keypad[0]:
-            self.registers[x] = 0
-            
-        elif self.keypad[1]:
-            self.registers[x] = 1
-            
-        elif self.keypad[2]:
-            self.registers[x] = 2
-            
-        elif self.keypad[3]:
-            self.registers[x] = 3
-            
-        elif self.keypad[4]:
-            self.registers[x] = 4
-            
-        elif self.keypad[5]:
-            self.registers[x] = 5
-            
-        elif self.keypad[6]:
-            self.registers[x] = 6
-            
-        elif self.keypad[7]:
-            self.registers[x] = 7
-            
-        elif self.keypad[8]:
-            self.registers[x] = 8
-            
-        elif self.keypad[9]:
-            self.registers[x] = 9
-            
-        elif self.keypad[10]:
-            self.registers[x] = 10
-            
-        elif self.keypad[11]:
-            self.registers[x] = 11
-        
-        elif self.keypad[12]:
-            self.registers[x] = 12
-        
-        elif self.keypad[13]:
-            self.registers[x] = 13
-        
-        elif self.keypad[14]:
-            self.registers[x] = 14
-        
-        elif self.keypad[15]:
-            self.registers[x] = 15
-        
-        else:
-            # No key pressed, wait for a key press
+        # Repeat this instruction until a key has been pressed and then released,
+        # so that a single press is not read more than once
+        if self.waiting_key is None:
+            for key in range(16):
+                if self.keypad[key]:
+                    self.waiting_key = key
+                    break
             self.pc -= 2
+        elif self.keypad[self.waiting_key]:
+            self.pc -= 2
+        else:
+            self.registers[x] = self.waiting_key
+            self.waiting_key = None
 
     # LD DT, Vx - Set delay timer = Vx
     def OP_Fx15(self, *args):
@@ -487,7 +452,7 @@ class Chip8():
         # The opcode is stored in self.opcode
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
-        self.index += self.registers[x]
+        self.index = (self.index + self.registers[x]) & 0xFFFF
     
     # LD F, Vx - Set I = location of sprite for digit Vx
     def OP_Fx29(self, *args):
@@ -495,7 +460,7 @@ class Chip8():
         # The opcode is stored in self.opcode
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
-        self.index = FONTSET_START_ADDRESS + (self.registers[x] * 5)
+        self.index = FONTSET_START_ADDRESS + ((self.registers[x] & 0xF) * 5)
     
     # LD B, Vx - Store BCD representation of Vx in memory locations I, I+1, and I+2
     def OP_Fx33(self, *args):
@@ -504,9 +469,9 @@ class Chip8():
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
         value = self.registers[x]
-        self.memory[self.index] = value // 100
-        self.memory[self.index + 1] = (value // 10) % 10
-        self.memory[self.index + 2] = value % 10
+        self.memory[self.index & 0x0FFF] = value // 100
+        self.memory[(self.index + 1) & 0x0FFF] = (value // 10) % 10
+        self.memory[(self.index + 2) & 0x0FFF] = value % 10
     
     # LD [I], Vx - Store registers V0 to Vx in memory starting at location I
     def OP_Fx55(self, *args):
@@ -515,7 +480,7 @@ class Chip8():
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
         for i in range(x + 1):
-            self.memory[self.index + i] = self.registers[i]
+            self.memory[(self.index + i) & 0x0FFF] = self.registers[i]
     
     # LD Vx, [I] - Read registers V0 to Vx from memory starting at location I
     def OP_Fx65(self, *args):
@@ -524,10 +489,12 @@ class Chip8():
         # The first byte of the opcode is the register number (Vx)
         x = (self.opcode & 0x0F00) >> 8
         for i in range(x + 1):
-            self.registers[i] = self.memory[self.index + i]
+            self.registers[i] = self.memory[(self.index + i) & 0x0FFF]
 
     def Cycle(self):
         # Fetch the opcode
+        if self.pc > MEMORY_SIZE - 2:
+            raise Chip8Error(f"Program counter is outside memory: {hex(self.pc)}")
         self.opcode = (self.memory[self.pc] << 8) | self.memory[self.pc + 1]
 
         # Increment the program counter
@@ -546,14 +513,14 @@ class Chip8():
         else:
             print(f"Unknown opcode: {hex(self.opcode)}")
 
-        # Update timers
+    # Count both timers down by one. Call this 60 times per second
+    def update_timers(self):
         if self.delay_timer > 0:
             self.delay_timer -= 1
         if self.sound_timer > 0:
             self.sound_timer -= 1
 
 # Load the fontset
-fontset = ctypes.c_uint8 * FONTSET_SIZE
 fontset = [
     0xF0, 0x90, 0x90, 0x90, 0xF0, # 0
     0x20, 0x60, 0x20, 0x20, 0x70, # 1
@@ -568,22 +535,39 @@ fontset = [
     0xF0, 0x90, 0xF0, 0x90, 0x90, # A
     0xE0, 0x90, 0xE0, 0x90, 0xE0, # B
     0xF0, 0x80, 0x80, 0x80, 0xF0, # C
-    0xF0, 0x80, 0xF0, 0x90, 0xF0, # D
+    0xE0, 0x90, 0x90, 0x90, 0xE0, # D
     0xF0, 0x80, 0xF0, 0x80, 0x80, # E
     0xF0, 0x80, 0xF0, 0x90, 0x90  # F
 ]
 
-if __name__ == "__main__":
-    Chip8 = Chip8()
-    Chip8.load_fontset()
-    Chip8.load_rom("roms\path_to_rom.ch8") # Insert path to rom file for execution here (not all ROMS work perfectly)
-        
+# Map keyboard keys to the CHIP-8 keypad
+KEY_MAP = {
+    pygame.K_1: 0x1, pygame.K_2: 0x2, pygame.K_3: 0x3, pygame.K_4: 0xC,
+    pygame.K_q: 0x4, pygame.K_w: 0x5, pygame.K_e: 0x6, pygame.K_r: 0xD,
+    pygame.K_a: 0x7, pygame.K_s: 0x8, pygame.K_d: 0x9, pygame.K_f: 0xE,
+    pygame.K_z: 0xA, pygame.K_x: 0x0, pygame.K_c: 0xB, pygame.K_v: 0xF
+}
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("Usage: python main.py <path to ROM>")
+        return 2
+
+    chip8 = Chip8()
+    chip8.load_fontset()
+    try:
+        chip8.load_rom(sys.argv[1])
+    except (OSError, Chip8Error) as error:
+        print(f"Could not load ROM: {error}")
+        return 1
 
     pygame.init()
     screen = pygame.display.set_mode((64 * 10, 32 * 10))  # Scale display by 10x
     pygame.display.set_caption("CHIP-8 Emulator")
     clock = pygame.time.Clock()
 
+    exit_code = 0
     running = True
     while running:
         for event in pygame.event.get():
@@ -592,42 +576,34 @@ if __name__ == "__main__":
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     running = False
-                # Map keys to CHIP-8 keypad
-                elif event.key in [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4,
-                                   pygame.K_q, pygame.K_w, pygame.K_e, pygame.K_r,
-                                   pygame.K_a, pygame.K_s, pygame.K_d, pygame.K_f,
-                                   pygame.K_z, pygame.K_x, pygame.K_c, pygame.K_v]:
-                    key_map = {
-                        pygame.K_1: 0x1, pygame.K_2: 0x2, pygame.K_3: 0x3, pygame.K_4: 0xC,
-                        pygame.K_q: 0x4, pygame.K_w: 0x5, pygame.K_e: 0x6, pygame.K_r: 0xD,
-                        pygame.K_a: 0x7, pygame.K_s: 0x8, pygame.K_d: 0x9, pygame.K_f: 0xE,
-                        pygame.K_z: 0xA, pygame.K_x: 0x0, pygame.K_c: 0xB, pygame.K_v: 0xF
-                    }
-                    Chip8.keypad[key_map[event.key]] = 1
+                elif event.key in KEY_MAP:
+                    chip8.keypad[KEY_MAP[event.key]] = 1
             elif event.type == pygame.KEYUP:
-                if event.key in [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4,
-                                 pygame.K_q, pygame.K_w, pygame.K_e, pygame.K_r,
-                                 pygame.K_a, pygame.K_s, pygame.K_d, pygame.K_f,
-                                 pygame.K_z, pygame.K_x, pygame.K_c, pygame.K_v]:
-                    key_map = {
-                        pygame.K_1: 0x1, pygame.K_2: 0x2, pygame.K_3: 0x3, pygame.K_4: 0xC,
-                        pygame.K_q: 0x4, pygame.K_w: 0x5, pygame.K_e: 0x6, pygame.K_r: 0xD,
-                        pygame.K_a: 0x7, pygame.K_s: 0x8, pygame.K_d: 0x9, pygame.K_f: 0xE,
-                        pygame.K_z: 0xA, pygame.K_x: 0x0, pygame.K_c: 0xB, pygame.K_v: 0xF
-                    }
-                    Chip8.keypad[key_map[event.key]] = 0
+                if event.key in KEY_MAP:
+                    chip8.keypad[KEY_MAP[event.key]] = 0
 
-        # Execute one cycle
-        Chip8.Cycle()
+        # Run several instructions per frame, but update the timers only once
+        try:
+            for _ in range(CYCLES_PER_FRAME):
+                chip8.Cycle()
+        except Chip8Error as error:
+            print(f"Emulation stopped: {error}")
+            exit_code = 1
+            running = False
+        chip8.update_timers()
 
         # Render display
         screen.fill((0, 0, 0))  # Clear screen
         for y in range(32):
             for x in range(64):
-                if Chip8.display[x + (y * 64)]:
+                if chip8.display[x + (y * 64)]:
                     pygame.draw.rect(screen, (255, 255, 255), (x * 10, y * 10, 10, 10))
         pygame.display.flip()
         clock.tick(60)  # Limit to 60 FPS
 
     pygame.quit()
-    sys.exit(0)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
